@@ -2,7 +2,13 @@
 
 This project creates a graph database using [Kùzu](https://kuzudb.com/) to store and analyze connections between webpages, with interactive visualizations powered by [yFiles](https://www.yworks.com/products/yfiles). Developed to explore interconnected ideas across a curated set of webpages and to master the capabilities of Kùzu graph databases, this project serves as both a practical tool for discovering hidden relationships and an educational exercise in graph database design.
 
-![image](https://github.com/user-attachments/assets/1c53a0d9-b26d-484a-b903-678864697fc0)
+## Example graph
+
+![Full webpage knowledge graph with 212 nodes and 211 connections, highlighting the Financial crime technology category and its 14 webpages in orange](assets/financial-crime-knowledge-graph.png)
+
+## How it works
+
+![System diagram showing URLs or CSV input, Flask and web scraping, content cleaning and keyword extraction with Ollama, storage in Kùzu and CSV, and interactive yFiles visualization](assets/system-diagram.png)
 
 
 ## Project Overview
