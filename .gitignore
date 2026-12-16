@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Flask app runtime database and CSV snapshot
+dockerapp/app/data/

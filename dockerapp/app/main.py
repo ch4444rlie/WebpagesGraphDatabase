@@ -1,507 +1,319 @@
-from flask import Flask, render_template, request, redirect, url_for, jsonify, flash
-import kuzu
+import csv
+import io
+import json
 import os
+import re
+from pathlib import Path
+from urllib.parse import quote, urlsplit, urlunsplit
+
 import requests
 from bs4 import BeautifulSoup
-import urllib.parse
+from flask import Blueprint, Flask, current_app, flash, jsonify, redirect, render_template, request, url_for
 from ollama import Client
-import re
-import io
-import csv
 
-app = Flask(__name__, template_folder='templates')
-app.secret_key = 'your_secret_key'  # Replace with a secure random string in production
+from graph_store import GraphStore, UNCATEGORIZED, metadata_record, split_keywords
 
-# Initialize Kùzu database
-db_path = "/app/db/kuzu.db"
-try:
-    db = kuzu.Database(db_path)
-    conn = kuzu.Connection(db)
-    conn.execute("CREATE NODE TABLE IF NOT EXISTS Link (url STRING, title STRING, raw_category STRING, suggested_category STRING, raw_content STRING, cleaned_content STRING, keywords STRING, category_explanation STRING, keyword_explanation STRING, PRIMARY KEY (url))")
-    conn.execute("CREATE NODE TABLE IF NOT EXISTS Category (name STRING, PRIMARY KEY (name))")
-    conn.execute("CREATE NODE TABLE IF NOT EXISTS Keyword (name STRING, PRIMARY KEY (name))")
-    conn.execute("CREATE REL TABLE IF NOT EXISTS BELONGS_TO (FROM Link TO Category)")
-    conn.execute("CREATE REL TABLE IF NOT EXISTS HAS_KEYWORD (FROM Link TO Keyword)")
-    result = conn.execute("MATCH (l:Link) RETURN COUNT(l) AS cnt")
-    count = result.get_next()[0]
-    if count == 0:
-        conn.execute("MERGE (:Link {url: 'https://kuzudb.com', title: 'Kùzu Database', raw_category: 'Database', suggested_category: 'Database', raw_content: 'Graph database platform', cleaned_content: 'Graph database platform', keywords: 'graph database', category_explanation: 'None', keyword_explanation: 'None'})")
-        conn.execute("MERGE (:Link {url: 'https://example.com', title: 'Example Site', raw_category: 'Example', suggested_category: 'Example', raw_content: 'Example content', cleaned_content: 'Example content', keywords: 'example', category_explanation: 'None', keyword_explanation: 'None'})")
-        conn.execute("MERGE (:Category {name: 'Database'})")
-        conn.execute("MERGE (:Keyword {name: 'graph database'})")
-        conn.execute("MATCH (l:Link {url: 'https://kuzudb.com'}), (c:Category {name: 'Database'}) MERGE (l)-[:BELONGS_TO]->(c)")
-        conn.execute("MATCH (l:Link {url: 'https://example.com'}), (c:Category {name: 'Database'}) MERGE (l)-[:BELONGS_TO]->(c)")
-        conn.execute("MATCH (l:Link {url: 'https://kuzudb.com'}), (k:Keyword {name: 'graph database'}) MERGE (l)-[:HAS_KEYWORD]->(k)")
-        print("Kùzu database initialized with sample data")
-except Exception as e:
-    print(f"Error initializing Kùzu: {e}")
-    raise
 
-# Helper functions
-def clean_content_with_ollama(content, ollama_host):
-    if not content or len(content.strip()) < 100:
-        return ""
-    prompt = f"Extract the main meaningful content from the following text, up to 500 characters: {content[:2000]}"
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_MODEL = "mistral:7b-instruct-v0.3-q4_0"
+CATEGORY_NAMES = (
+    "general tools", "graph technologies", "healthcare data", "ai and legal systems",
+    "federated search", "organized crime analysis", "beneficial ownership",
+    "financial crime technology", "corporate governance", "power and utilities",
+    "environmental sustainability", "legal systems", "Social Media", "Community Platform",
+    "Database", "News", "Blog", "E-commerce", "International Economics/Policy",
+    "Data Analysis", "Machine Learning / AI",
+)
+CATEGORIES = {category.casefold(): category for category in CATEGORY_NAMES}
+METADATA_COLUMNS = {"title", "content", "category", "keyword", "category_explanation", "keyword_explanation"}
+
+web = Blueprint("web", __name__)
+
+
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=os.environ.get("GRAPH_SECRET_KEY") or os.urandom(32),
+        DATA_DIR=os.environ.get("GRAPH_DATA_DIR", APP_DIR / "data"),
+        SEED_CSV=APP_DIR / "links_with_metadata.csv",
+        DB_BUFFER_POOL_SIZE=0,
+        OLLAMA_HOST=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
+        OLLAMA_MODEL=os.environ.get("OLLAMA_MODEL", DEFAULT_MODEL),
+    )
+    if config:
+        app.config.update(config)
+    store = GraphStore(app.config["DATA_DIR"], app.config["SEED_CSV"], app.config["DB_BUFFER_POOL_SIZE"])
+    app.extensions["graph_store"] = store
     try:
-        client = Client(host=ollama_host, timeout=20)
-        response = client.chat(model='mistral:7b-instruct-v0.3-q4_0', messages=[{'role': 'user', 'content': prompt}])
-        return response['message']['content'].strip()[:500]
-    except Exception as e:
-        print(f"Failed to clean content with Ollama: {e}")
-        return content[:500]
+        store.write_snapshot()
+    except OSError:
+        app.logger.exception("Could not write the initial CSV snapshot")
+    app.register_blueprint(web)
+    return app
 
-def parse_category_and_keywords(response):
-    categories = [
-        'general tools', 'graph technologies', 'healthcare data', 'ai and legal systems',
-        'federated search', 'organized crime analysis', 'beneficial ownership',
-        'financial crime technology', 'corporate governance', 'power and utilities',
-        'Social Media', 'Community Platform', 'Database', 'News', 'Blog', 'E-commerce',
-        'International Economics/Policy', 'Data Analysis', 'Machine Learning / AI'
-    ]
-    category = 'Uncategorized'
-    suggested_category = 'Uncategorized'
-    keywords = ['none']
-    if not response:
-        return category, suggested_category, keywords
-    match = re.search(r'Category:\s*([A-Za-z\s/]+)(?:\s*Keywords:|$)', response)
-    if match:
-        suggested_category = match.group(1).strip()
-    for cat in categories:
-        if cat.lower() == suggested_category.lower() or cat.lower() in response.lower():
-            category = cat
-            break
-    match = re.search(r'Keywords:\s*([^.]+)', response)
-    if match:
-        keyword_str = match.group(1).strip()
-        keywords = [k.strip() for k in keyword_str.split(',') if k.strip()][:3]
-    if not keywords or keywords == ['none']:
-        keywords = re.findall(r'\b[A-Z][a-zA-Z\s-]+\b', response)
-        keywords = [k.strip() for k in keywords if len(k.split()) <= 2 and k.lower() not in category.lower() and k.lower() not in suggested_category.lower()][:3]
-    return category, suggested_category, keywords if keywords else ['none']
 
-def preload_metadata_csv():
-    csv_path = "/app/links_with_metadata.csv"
-    if not os.path.exists(csv_path):
-        print("No links_with_metadata.csv found, skipping preload")
-        return 0
+def normalize_url(value):
+    value = (value or "").strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    elif not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
+        value = "https://" + value
     try:
-        with open(csv_path, 'r', encoding='utf-8') as file:
-            csv_reader = csv.DictReader(file)
-            required_fields = ['url', 'title', 'content', 'category', 'keyword', 'category_explanation', 'keyword_explanation']
-            if not all(field in csv_reader.fieldnames for field in required_fields):
-                print(f"links_with_metadata.csv missing required columns: {required_fields}, skipping preload")
-                return 0
-            processed = 0
-            for row in csv_reader:
-                url = row['url'].strip()
-                if not url:
-                    print(f"Skipping empty URL in preload row {csv_reader.line_num}")
-                    continue
-                if not url.startswith(('http://', 'https://')):
-                    url = 'https://' + url
-                parsed_url = urllib.parse.urlparse(url)
-                normalized_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}".rstrip('/')
-                url = urllib.parse.quote(normalized_url, safe=':/?=&')
-                result = conn.execute("MATCH (l:Link {url: $url}) RETURN l.url", {"url": url})
-                if result.has_next():
-                    print(f"Skipping existing link during preload row {csv_reader.line_num}: {url}")
-                    continue
-                title = row['title'].strip() if row['title'] else url
-                raw_content = row['content'][:5000].strip() if row['content'] else ""
-                cleaned_content = raw_content[:500]
-                raw_category = row['category'].strip() if row['category'] else 'Uncategorized'
-                suggested_category = raw_category
-                category_explanation = row['category_explanation'].strip() if row['category_explanation'] else 'None'
-                keyword_explanation = row['keyword_explanation'].strip() if row['keyword_explanation'] else 'None'
-                keywords = [k.strip() for k in row['keyword'].split(',') if k.strip()][:3] if row['keyword'] else ['none']
-                category, _, _ = parse_category_and_keywords(f"Category: {raw_category}")
-                keywords_str = ', '.join(keywords) if keywords and keywords != ['none'] else 'none'
-                conn.execute(
-                    "MERGE (:Link {url: $url, title: $title, raw_category: $raw_category, suggested_category: $suggested_category, "
-                    "raw_content: $raw_content, cleaned_content: $cleaned_content, keywords: $keywords, "
-                    "category_explanation: $category_explanation, keyword_explanation: $keyword_explanation})",
-                    {
-                        "url": url,
-                        "title": title,
-                        "raw_category": raw_category,
-                        "suggested_category": suggested_category,
-                        "raw_content": raw_content,
-                        "cleaned_content": cleaned_content,
-                        "keywords": keywords_str,
-                        "category_explanation": category_explanation,
-                        "keyword_explanation": keyword_explanation
-                    }
-                )
-                conn.execute("MERGE (c:Category {name: $name})", {"name": category})
-                conn.execute(
-                    "MATCH (l:Link {url: $url}), (c:Category {name: $name}) MERGE (l)-[:BELONGS_TO]->(c)",
-                    {"url": url, "name": category}
-                )
-                for keyword in keywords:
-                    if keyword != 'none':
-                        conn.execute("MERGE (k:Keyword {name: $name})", {"name": keyword})
-                        conn.execute(
-                            "MATCH (l:Link {url: $url}), (k:Keyword {name: $name}) MERGE (l)-[:HAS_KEYWORD]->(k)",
-                            {"url": url, "name": keyword}
-                        )
-                print(f"Preloaded link in row {csv_reader.line_num}: {url}, Title: {title}, Category: {category}, "
-                      f"Suggested Category: {suggested_category}, Keywords: {keywords}")
-                processed += 1
-            print(f"Preloaded {processed} links from links_with_metadata.csv")
-            return processed
-    except Exception as e:
-        print(f"Error preloading links_with_metadata.csv: {e}")
-        flash(f"Error preloading CSV: {str(e)}")
-        return 0
+        parts = urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as error:
+        raise ValueError("Enter a valid HTTP or HTTPS URL.") from error
+    if (
+        parts.scheme not in ("http", "https")
+        or not host
+        or parts.username is not None
+        or any(char.isspace() for char in parts.netloc)
+    ):
+        raise ValueError("Enter a valid HTTP or HTTPS URL.")
+    if ":" in host:
+        host = f"[{host}]"
+    authority = f"{host}:{port}" if port is not None else host
+    path = "" if parts.path == "/" else quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    query = quote(parts.query, safe="/?%:@!$&'()*+,;=-._~")
+    return urlunsplit((parts.scheme, authority, path, query, ""))
 
-def save_to_csv():
-    csv_path = "/app/links_with_metadata.csv"
-    try:
-        result = conn.execute("MATCH (l:Link) RETURN l.url, l.title, l.raw_content, l.raw_category, l.keywords, l.category_explanation, l.keyword_explanation")
-        links = [{
-            "url": row[0],
-            "title": row[1] if row[1] else '',
-            "content": row[2] if row[2] else '',
-            "category": row[3] if row[3] else '',
-            "keyword": row[4] if row[4] else '',
-            "category_explanation": row[5] if row[5] else '',
-            "keyword_explanation": row[6] if row[6] else ''
-        } for row in result]
-        with open(csv_path, 'w', encoding='utf-8', newline='') as file:
-            writer = csv.DictWriter(file, fieldnames=['url', 'title', 'content', 'category', 'keyword', 'category_explanation', 'keyword_explanation'])
-            writer.writeheader()
-            for link in links:
-                writer.writerow(link)
-        print(f"Saved {len(links)} links to {csv_path}")
-    except Exception as e:
-        print(f"Error saving to CSV: {e}")
-        flash(f"Error saving to CSV: {str(e)}")
 
-# Routes
-@app.route("/", methods=["GET"])
-@app.route("/index", methods=["GET"])
-def index():
-    try:
-        result = conn.execute("MATCH (l:Link)-[:BELONGS_TO]->(c:Category) RETURN l.url, l.title, c.name, l.raw_category, l.suggested_category, l.raw_content, l.cleaned_content, l.keywords, l.category_explanation, l.keyword_explanation")
-        links = [{
-            "url": row[0],
-            "title": row[1],
-            "category": row[2],
-            "raw_category": row[3],
-            "suggested_category": row[4] if row[4] else 'None',
-            "raw_content": row[5] if row[5] else 'Failed to fetch content',
-            "cleaned_content": row[6] if row[6] else 'Failed to clean content',
-            "keywords": row[7] if row[7] else 'none',
-            "category_explanation": row[8] if row[8] else 'None',
-            "keyword_explanation": row[9] if row[9] else 'None'
-        } for row in result]
-        print("Fetched links for index route")
-        result = conn.execute("""
-            MATCH (l1:Link)-[:HAS_KEYWORD]->(k:Keyword)<-[:HAS_KEYWORD]-(l2:Link), 
-                  (l1)-[:BELONGS_TO]->(c1:Category), (l2)-[:BELONGS_TO]->(c2:Category)
-            WHERE l1.url <> l2.url AND c1.name <> c2.name
-            RETURN l1.url, l2.url, k.name, c1.name, c2.name
-        """)
-        interconnections = [{
-            "link1": row[0],
-            "link2": row[1],
-            "keyword": row[2],
-            "category1": row[3],
-            "category2": row[4]
-        } for row in result]
-        return render_template("index.html", links=links, interconnections=interconnections)
-    except Exception as e:
-        print(f"Error fetching links: {e}")
-        return f"Error: {str(e)}", 500
+def fetch_page(url):
+    response = requests.get(url, headers={"User-Agent": "WebpagesGraphDatabase/1.0"}, timeout=10)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    content = " ".join(
+        element.get_text(" ", strip=True)
+        for element in soup.find_all(["p", "h1", "h2", "h3", "h4", "h5", "h6"])
+    )
+    return title or url, content[:5000]
 
-@app.route("/upload_csv", methods=["POST"])
-def upload_csv():
-    try:
-        result = conn.execute("MATCH (l:Link) RETURN COUNT(l) AS cnt")
-        print(f"Total links before CSV upload: {result.get_next()[0]}")
-        if 'file' not in request.files:
-            flash("No file uploaded")
-            return redirect(url_for("index"))
-        file = request.files['file']
-        if not file.filename.endswith('.csv'):
-            flash("File must be a CSV")
-            return redirect(url_for("index"))
-        batch_size = int(request.form.get('batch_size', 5))
-        try:
-            stream = io.StringIO(file.stream.read().decode("UTF-8"), newline=None)
-        except UnicodeDecodeError as e:
-            flash(f"Invalid CSV encoding, please use UTF-8: {str(e)}")
-            return redirect(url_for("index"))
-        csv_reader = csv.DictReader(stream)
-        required_fields = ['url']
-        metadata_fields = ['url', 'title', 'content', 'category', 'keyword', 'category_explanation', 'keyword_explanation']
-        is_metadata_csv = all(field in csv_reader.fieldnames for field in metadata_fields)
-        if not all(field in csv_reader.fieldnames for field in required_fields):
-            flash("CSV must contain a 'url' column")
-            return redirect(url_for("index"))
-        processed = 0
-        skipped = 0
-        for row in csv_reader:
-            if processed >= batch_size:
-                break
-            url = row['url'].strip()
-            if not url:
-                print(f"Skipping empty URL in row {csv_reader.line_num}")
-                skipped += 1
-                continue
-            if not url.startswith(('http://', 'https://')):
-                url = 'https://' + url
-            parsed_url = urllib.parse.urlparse(url)
-            normalized_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}".rstrip('/')
-            url = urllib.parse.quote(normalized_url, safe=':/?=&')
-            result = conn.execute("MATCH (l:Link {url: $url}) RETURN l.url", {"url": url})
-            if result.has_next():
-                print(f"Skipping duplicate link in row {csv_reader.line_num}: {url}")
-                skipped += 1
-                continue
-            try:
-                if is_metadata_csv:
-                    title = row['title'].strip() if row['title'] else url
-                    raw_content = row['content'][:5000].strip() if row['content'] else ""
-                    cleaned_content = raw_content[:500]
-                    raw_category = row['category'].strip() if row['category'] else 'Uncategorized'
-                    suggested_category = raw_category
-                    category_explanation = row['category_explanation'].strip() if row['category_explanation'] else 'None'
-                    keyword_explanation = row['keyword_explanation'].strip() if row['keyword_explanation'] else 'None'
-                    keywords = [k.strip() for k in row['keyword'].split(',') if k.strip()][:3] if row['keyword'] else ['none']
-                    category, _, _ = parse_category_and_keywords(f"Category: {raw_category}")
-                    keywords_str = ', '.join(keywords) if keywords and keywords != ['none'] else 'none'
-                else:
-                    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-                    try:
-                        response = requests.get(url, headers=headers, timeout=10)
-                        response.raise_for_status()
-                        soup = BeautifulSoup(response.text, 'html.parser')
-                        title = soup.title.string.strip() if soup.title else url
-                        text_elements = soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
-                        raw_content = ' '.join(element.get_text(strip=True) for element in text_elements)[:5000]
-                    except requests.RequestException as e:
-                        print(f"Failed to fetch title/content for {url} in row {csv_reader.line_num}: {e}")
-                        title = url
-                        raw_content = "Failed to fetch content"
-                    ollama_host = os.getenv('OLLAMA_HOST', 'http://host.docker.internal:11434')
-                    cleaned_content = clean_content_with_ollama(raw_content, ollama_host)
-                    try:
-                        client = Client(host=ollama_host, timeout=20)
-                        content_for_prompt = cleaned_content if cleaned_content else raw_content[:1000]
-                        prompt = (
-                            f"Given the webpage title '{title}' and the following content excerpt: '{content_for_prompt[:1000]}', "
-                            f"suggest a single category (e.g., Social Media, Database, News) and up to three keywords (1-2 words each)."
-                        )
-                        response = client.chat(model='mistral:7b-instruct-v0.3-q4_0', messages=[{'role': 'user', 'content': prompt}])
-                        raw_category = response['message']['content'].strip()
-                        category, suggested_category, keywords = parse_category_and_keywords(raw_category)
-                        category_explanation = 'Generated by LLM'
-                        keyword_explanation = 'Generated by LLM'
-                        keywords_str = ', '.join(keywords) if keywords and keywords != ['none'] else 'none'
-                    except Exception as e:
-                        print(f"Failed to connect to Ollama for {url} in row {csv_reader.line_num}: {e}")
-                        raw_category = 'Failed to connect to Ollama'
-                        category = 'Uncategorized'
-                        suggested_category = 'Uncategorized'
-                        keywords = ['none']
-                        keywords_str = 'none'
-                        category_explanation = 'Ollama failure'
-                        keyword_explanation = 'Ollama failure'
-                        cleaned_content = raw_content[:500]
-                conn.execute(
-                    "MERGE (:Link {url: $url, title: $title, raw_category: $raw_category, suggested_category: $suggested_category, "
-                    "raw_content: $raw_content, cleaned_content: $cleaned_content, keywords: $keywords, "
-                    "category_explanation: $category_explanation, keyword_explanation: $keyword_explanation})",
-                    {
-                        "url": url,
-                        "title": title,
-                        "raw_category": raw_category,
-                        "suggested_category": suggested_category,
-                        "raw_content": raw_content,
-                        "cleaned_content": cleaned_content,
-                        "keywords": keywords_str,
-                        "category_explanation": category_explanation,
-                        "keyword_explanation": keyword_explanation
-                    }
-                )
-                conn.execute("MERGE (c:Category {name: $name})", {"name": category})
-                conn.execute(
-                    "MATCH (l:Link {url: $url}), (c:Category {name: $name}) MERGE (l)-[:BELONGS_TO]->(c)",
-                    {"url": url, "name": category}
-                )
-                for keyword in keywords:
-                    if keyword != 'none':
-                        conn.execute("MERGE (k:Keyword {name: $name})", {"name": keyword})
-                        conn.execute(
-                            "MATCH (l:Link {url: $url}), (k:Keyword {name: $name}) MERGE (l)-[:HAS_KEYWORD]->(k)",
-                            {"url": url, "name": keyword}
-                        )
-                print(f"Added link in row {csv_reader.line_num}: {url}, Title: {title}, Category: {category}, "
-                      f"Suggested Category: {suggested_category}, Keywords: {keywords}")
-                processed += 1
-            except Exception as e:
-                print(f"Error processing row {csv_reader.line_num} for URL {url}: {e}")
-                flash(f"Error processing row {csv_reader.line_num} for URL {url}: {str(e)}")
-                skipped += 1
-                continue
-        result = conn.execute("MATCH (l:Link) RETURN COUNT(l) AS cnt")
-        print(f"Total links after CSV upload: {result.get_next()[0]}")
-        save_to_csv()  # Save to CSV after uploading
-        flash(f"Successfully processed {processed} links, skipped {skipped} duplicates or invalid entries")
-        return redirect(url_for("index"))
-    except Exception as e:
-        print(f"Error processing CSV: {e}")
-        flash(f"Error processing CSV: {str(e)}")
-        return redirect(url_for("index"))
 
-@app.route("/add_link", methods=["POST"])
-def add_link():
+def analyze_page(url):
     try:
-        url = request.form["url"]
-        if not url.startswith(('http://', 'https://')):
-            url = 'https://' + url
-        parsed_url = urllib.parse.urlparse(url)
-        normalized_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}".rstrip('/')
-        url = urllib.parse.quote(normalized_url, safe=':/?=&')
-        result = conn.execute("MATCH (l:Link {url: $url}) RETURN l.url", {"url": url})
-        if result.has_next():
-            print(f"Skipping duplicate link: {url}")
-            flash(f"Link already exists: {url}")
-            return redirect(url_for("index"))
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-        content = ""
-        try:
-            response = requests.get(url, headers=headers, timeout=10)
-            response.raise_for_status()
-            soup = BeautifulSoup(response.text, 'html.parser')
-            title = soup.title.string.strip() if soup.title else url
-            text_elements = soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'])
-            content = ' '.join(element.get_text(strip=True) for element in text_elements)[:5000]
-        except requests.RequestException as e:
-            print(f"Failed to fetch title/content for {url}: {e}")
-            title = url
-            content = "Failed to fetch content"
-        ollama_host = os.getenv('OLLAMA_HOST', 'http://host.docker.internal:11434')
-        cleaned_content = clean_content_with_ollama(content, ollama_host)
-        try:
-            client = Client(host=ollama_host, timeout=20)
-            content_for_prompt = cleaned_content if cleaned_content else content[:1000]
-            prompt = (
-                f"Given the webpage title '{title}' and the following content excerpt: '{content_for_prompt[:1000]}', "
-                f"suggest a single category (e.g., Social Media, Database, News) and up to three keywords (1-2 words each)."
-            )
-            response = client.chat(model='mistral:7b-instruct-v0.3-q4_0', messages=[{'role': 'user', 'content': prompt}])
-            raw_category = response['message']['content'].strip()
-            category, suggested_category, keywords = parse_category_and_keywords(raw_category)
-            print(f"Ollama raw response: {raw_category}")
-            conn.execute("MERGE (c:Category {name: $name})", {"name": category})
-            for keyword in keywords:
-                if keyword != 'none':
-                    conn.execute("MERGE (k:Keyword {name: $name})", {"name": keyword})
-                    conn.execute("MATCH (l:Link {url: $url}), (k:Keyword {name: $name}) MERGE (l)-[:HAS_KEYWORD]->(k)", {"url": url, "name": keyword})
-            keywords_str = ', '.join(keywords) if keywords and keywords != ['none'] else 'none'
-        except Exception as e:
-            print(f"Failed to connect to Ollama at {ollama_host}: {e}")
-            raw_category = 'Failed to connect to Ollama'
-            category = 'Uncategorized'
-            suggested_category = 'Uncategorized'
-            keywords = ['none']
-            keywords_str = 'none'
-            conn.execute("MERGE (c:Category {name: 'Uncategorized'})")
-        conn.execute(
-            "MERGE (:Link {url: $url, title: $title, raw_category: $raw_category, suggested_category: $suggested_category, "
-            "raw_content: $raw_content, cleaned_content: $cleaned_content, keywords: $keywords})",
-            {
-                "url": url,
-                "title": title,
-                "raw_category": raw_category,
-                "suggested_category": suggested_category,
-                "raw_content": content,
-                "cleaned_content": cleaned_content,
-                "keywords": keywords_str
-            }
+        title, content = fetch_page(url)
+    except requests.RequestException:
+        current_app.logger.warning("Webpage fetch failed", exc_info=True)
+        return metadata_record({}, url), "The page could not be fetched. Its URL was saved for reference."
+
+    record = metadata_record({"title": title, "content": content}, url)
+    try:
+        client = Client(host=current_app.config["OLLAMA_HOST"], timeout=20)
+        model = current_app.config["OLLAMA_MODEL"]
+        if len(content) >= 100:
+            response = client.chat(model=model, messages=[{
+                "role": "user",
+                "content": "Extract the main content of this webpage in 500 characters or fewer:\n" + content[:2000],
+            }])
+            cleaned = response["message"]["content"].strip()[:500]
+            record["cleaned_content"] = cleaned or record["cleaned_content"]
+
+        response = client.chat(model=model, format="json", messages=[{
+            "role": "user",
+            "content": (
+                "Return a JSON object with a category string and a keywords array of up to three short strings. "
+                f"Choose the category from: {', '.join(CATEGORY_NAMES)}.\n"
+                f"Webpage title: {title}\nContent: {record['cleaned_content']}"
+            ),
+        }])
+        metadata = json.loads(response["message"]["content"])
+        if not isinstance(metadata, dict):
+            raise ValueError("Ollama metadata was not a JSON object")
+        category = metadata.get("category")
+        keywords = metadata.get("keywords")
+        if not isinstance(category, str) or not isinstance(keywords, (str, list)):
+            raise ValueError("Ollama metadata did not contain a category and keywords")
+        suggested = category.strip() or UNCATEGORIZED
+        record.update(
+            category=CATEGORIES.get(suggested.casefold(), UNCATEGORIZED),
+            raw_category=suggested,
+            suggested_category=suggested,
+            keyword=", ".join(split_keywords(keywords)[:3]) or "none",
+            category_explanation="Generated by Ollama",
+            keyword_explanation="Generated by Ollama",
         )
-        conn.execute("MATCH (l:Link {url: $url}), (c:Category {name: $name}) MERGE (l)-[:BELONGS_TO]->(c)", {"url": url, "name": category})
-        print(f"Added link: {url}, Title: {title}, Category: {category}, Suggested Category: {suggested_category}, Keywords: {keywords}")
-        save_to_csv()  # Save to CSV after adding link
-        flash(f"Successfully added link: {url}")
-        return redirect(url_for("index"))
-    except Exception as e:
-        print(f"Error adding link: {e}")
-        flash(f"Error adding link: {str(e)}")
-        return redirect(url_for("index"))
+        return record, None
+    except Exception:
+        current_app.logger.warning("Ollama analysis failed", exc_info=True)
+        return record, "Ollama could not analyze the page. It was saved as Uncategorized."
 
-@app.route("/graph_data", methods=["GET"])
+
+def save_snapshot(store):
+    try:
+        store.write_snapshot()
+    except OSError:
+        current_app.logger.exception("Could not write the CSV snapshot")
+        flash("The database was updated, but the CSV snapshot could not be written.")
+
+
+def store_link(store, url, row=None):
+    with store.transaction() as connection:
+        if store.link_exists(connection, url):
+            return False, None
+    record, warning = analyze_page(url) if row is None else (metadata_record(row, url), None)
+    with store.transaction(write=True) as connection:
+        inserted = store.insert(connection, record)
+    return inserted, warning if inserted else None
+
+
+@web.get("/")
+@web.get("/index")
+def index():
+    store = current_app.extensions["graph_store"]
+    with store.transaction() as connection:
+        links = [
+            {**record, "raw_content": record["content"] or "No content available", "keywords": record["keyword"] or "none"}
+            for record in store.links(connection)
+        ]
+        pairs = connection.execute("""
+            MATCH (l1:Link)-[:HAS_KEYWORD]->(k:Keyword)<-[:HAS_KEYWORD]-(l2:Link),
+                  (l1)-[:BELONGS_TO]->(c1:Category), (l2)-[:BELONGS_TO]->(c2:Category)
+            WHERE l1.url < l2.url AND c1.name <> c2.name
+            RETURN l1.url, l2.url, k.name, c1.name, c2.name
+            ORDER BY k.name, l1.url, l2.url
+        """)
+        interconnections = [
+            dict(zip(("link1", "link2", "keyword", "category1", "category2"), row))
+            for row in pairs
+        ]
+    return render_template("index.html", links=links, interconnections=interconnections)
+
+
+@web.post("/add_link")
+def add_link():
+    store = current_app.extensions["graph_store"]
+    try:
+        url = normalize_url(request.form.get("url"))
+        added, warning = store_link(store, url)
+    except ValueError as error:
+        flash(str(error))
+    except RuntimeError:
+        current_app.logger.exception("Failed to add a link")
+        flash("The link could not be added to the database.")
+    else:
+        if added:
+            save_snapshot(store)
+            flash(warning or "Link added.")
+        else:
+            flash("This link is already in the graph.")
+    return redirect(url_for("web.index"))
+
+
+@web.post("/upload_csv")
+def upload_csv():
+    file = request.files.get("file")
+    if file is None or not (file.filename or "").lower().endswith(".csv"):
+        flash("Choose a CSV file to upload.")
+        return redirect(url_for("web.index"))
+
+    try:
+        raw_limit = request.form.get("batch_size", "").strip()
+        limit = int(raw_limit) if raw_limit else None
+        if limit is not None and limit < 1:
+            raise ValueError("The import limit must be a positive whole number.")
+    except ValueError:
+        flash("The import limit must be a positive whole number.")
+        return redirect(url_for("web.index"))
+
+    try:
+        stream = io.StringIO(file.read().decode("utf-8-sig"), newline="")
+        reader = csv.DictReader(stream, strict=True)
+        if not reader.fieldnames or "url" not in reader.fieldnames:
+            flash("The CSV must include a url column.")
+            return redirect(url_for("web.index"))
+        use_metadata = bool(METADATA_COLUMNS.intersection(reader.fieldnames))
+        rows = list(reader)
+    except (UnicodeDecodeError, csv.Error):
+        flash("The file could not be read as a UTF-8 CSV.")
+        return redirect(url_for("web.index"))
+
+    store = current_app.extensions["graph_store"]
+    added = skipped = with_warnings = remaining = 0
+    for index, row in enumerate(rows):
+        if limit is not None and added >= limit:
+            remaining = len(rows) - index
+            break
+        try:
+            url = normalize_url(row.get("url"))
+        except ValueError:
+            skipped += 1
+            continue
+        try:
+            inserted, warning = store_link(store, url, row if use_metadata else None)
+        except RuntimeError:
+            current_app.logger.exception("Failed to import a CSV row")
+            skipped += 1
+            continue
+        added += int(inserted)
+        skipped += int(not inserted)
+        with_warnings += int(bool(warning))
+
+    if added:
+        save_snapshot(store)
+    flash(f"Imported {added} links. Skipped {skipped} duplicate, invalid, or failed rows.")
+    if remaining:
+        flash(f"The import limit left {remaining} rows unprocessed. Remove the limit to import the rest.")
+    if with_warnings:
+        flash(f"{with_warnings} saved links could not be fetched or analyzed completely.")
+    return redirect(url_for("web.index"))
+
+
+@web.get("/graph_data")
 def graph_data():
+    store = current_app.extensions["graph_store"]
     try:
-        nodes = []
-        result = conn.execute("MATCH (l:Link) WHERE l.title IS NOT NULL RETURN l.url, l.title")
-        link_count = 0
-        for row in result:
-            nodes.append({"id": f"Link:{row[0]}", "label": row[1], "group": "Link"})
-            link_count += 1
-        print(f"Fetched {link_count} links for graph")
-        
-        result = conn.execute("MATCH (c:Category) WHERE c.name IS NOT NULL RETURN c.name")
-        category_count = 0
-        for row in result:
-            nodes.append({"id": f"Category:{row[0]}", "label": row[0], "group": "Category"})
-            category_count += 1
-        print(f"Fetched {category_count} categories for graph")
-        
-        result = conn.execute("MATCH (k:Keyword) WHERE k.name IS NOT NULL RETURN k.name")
-        keyword_count = 0
-        for row in result:
-            nodes.append({"id": f"Keyword:{row[0]}", "label": row[0], "group": "Keyword"})
-            keyword_count += 1
-        print(f"Fetched {keyword_count} keywords for graph")
-        
-        edges = []
-        result = conn.execute("MATCH (l:Link)-[:BELONGS_TO]->(c:Category) WHERE l.url IS NOT NULL AND c.name IS NOT NULL RETURN l.url, c.name")
-        belongs_to_count = 0
-        for row in result:
-            edges.append({"from": f"Link:{row[0]}", "to": f"Category:{row[1]}"})
-            belongs_to_count += 1
-        print(f"Fetched {belongs_to_count} BELONGS_TO edges for graph")
-        
-        result = conn.execute("MATCH (l:Link)-[:HAS_KEYWORD]->(k:Keyword) WHERE l.url IS NOT NULL AND k.name IS NOT NULL RETURN l.url, k.name")
-        has_keyword_count = 0
-        for row in result:
-            edges.append({"from": f"Link:{row[0]}", "to": f"Keyword:{row[1]}"})
-            has_keyword_count += 1
-        print(f"Fetched {has_keyword_count} HAS_KEYWORD edges for graph")
-        
-        node_ids = [node['id'] for node in nodes]
-        print(f"Node IDs: {node_ids}")
-        if len(node_ids) != len(set(node_ids)):
-            print(f"Warning: Duplicate node IDs detected: {set([x for x in node_ids if node_ids.count(x) > 1])}")
-        
-        print(f"Graph data: {len(nodes)} nodes, {len(edges)} edges")
-        return jsonify({"nodes": nodes, "edges": edges})
-    except Exception as e:
-        print(f"Error fetching graph data: {e}")
-        return jsonify({"nodes": [], "edges": [], "error": str(e)}), 200
+        with store.transaction() as connection:
+            nodes = []
+            for group, query in (
+                ("Link", "MATCH (l:Link) RETURN l.url, coalesce(l.title, l.url)"),
+                ("Category", "MATCH (c:Category) RETURN c.name AS key, c.name AS label"),
+                ("Keyword", "MATCH (k:Keyword) RETURN k.name AS key, k.name AS label"),
+            ):
+                nodes.extend(
+                    {"id": f"{group}:{key}", "label": label or key, "group": group}
+                    for key, label in connection.execute(query)
+                )
+            edges = []
+            for group, query in (
+                ("Category", "MATCH (l:Link)-[:BELONGS_TO]->(c:Category) RETURN l.url, c.name"),
+                ("Keyword", "MATCH (l:Link)-[:HAS_KEYWORD]->(k:Keyword) RETURN l.url, k.name"),
+            ):
+                edges.extend(
+                    {"from": f"Link:{url}", "to": f"{group}:{name}"}
+                    for url, name in connection.execute(query)
+                )
+        return jsonify(nodes=nodes, edges=edges)
+    except RuntimeError:
+        current_app.logger.exception("Could not read the graph")
+        return jsonify(error="The graph could not be loaded."), 500
 
-@app.route("/delete_link", methods=["POST"])
+
+@web.post("/delete_link")
 def delete_link():
+    store = current_app.extensions["graph_store"]
+    url = request.form.get("url", "")
     try:
-        url = request.form["url"]
-        conn.execute("MATCH (l:Link {url: $url}) DETACH DELETE l", {"url": url})
-        print(f"Deleted link: {url}")
-        save_to_csv()  # Save to CSV after deleting link
-        flash(f"Successfully deleted link: {url}")
-        return redirect(url_for("index"))
-    except Exception as e:
-        print(f"Error deleting link: {e}")
-        flash(f"Error deleting link: {str(e)}")
-        return redirect(url_for("index"))
+        with store.transaction(write=True) as connection:
+            if not store.link_exists(connection, url):
+                flash("This link is no longer in the graph.")
+                return redirect(url_for("web.index"))
+            connection.execute("MATCH (l:Link {url: $url}) DETACH DELETE l", {"url": url})
+            store.remove_orphans(connection)
+    except RuntimeError:
+        current_app.logger.exception("Failed to delete a link")
+        flash("The link could not be deleted from the database.")
+    else:
+        save_snapshot(store)
+        flash("Link deleted.")
+    return redirect(url_for("web.index"))
 
-@app.route("/instructions", methods=["GET"])
+
+@web.get("/instructions")
 def instructions():
     return render_template("instructions.html")
 
+
 if __name__ == "__main__":
-    print("Starting Flask server")
-    preload_metadata_csv()
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    create_app().run(host=os.environ.get("GRAPH_HOST", "127.0.0.1"), port=5000)

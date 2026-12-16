@@ -1,27 +1,17 @@
-FROM python:3.9-slim
+FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies for pyarrow
-RUN apt-get update && apt-get install -y \
-    curl \
-    libffi-dev \
-    python3-dev \
-    && apt-get clean && rm -rf /var/lib/apt/lists/*
+ENV GRAPH_DATA_DIR=/app/db \
+    GRAPH_HOST=0.0.0.0 \
+    OLLAMA_HOST=http://host.docker.internal:11434
 
-# Install uv
-RUN curl -LsSf https://astral.sh/uv/0.4.27/install.sh | sh && \
-    mv /root/.cargo/bin/uv /usr/local/bin/uv
-
-# Copy and install dependencies
 COPY requirements.txt .
-RUN uv pip install --no-cache-dir --system -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy app files
-COPY app/main.py .
-COPY app/db/ ./db/
+COPY app/main.py app/graph_store.py app/links_with_metadata.csv ./
 COPY app/templates/ ./templates/
+COPY app/static/ ./static/
 
 EXPOSE 5000
-
 CMD ["python", "main.py"]

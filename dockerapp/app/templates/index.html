@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="utf-8">
     <title>Kùzu Webapp</title>
     <script src="https://visjs.github.io/vis-network/standalone/umd/vis-network.min.js"></script>
     <style>
@@ -15,27 +16,27 @@
         th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
         th { background-color: #f2f2f2; }
         form { margin-bottom: 20px; }
-        .flash { color: red; }
+        .flash, #graph-status.error { color: red; }
         .delete-btn { color: red; cursor: pointer; }
-        .truncated { max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-        .full-content { display: none; white-space: pre-wrap; }
-        .expanded { display: block; }
+        .link-row { cursor: pointer; }
+        .truncated, .link-content { max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .link-row.expanded .link-content { max-width: none; white-space: pre-wrap; overflow-wrap: anywhere; }
         .tab-container { margin-bottom: 20px; }
         .tab { 
             display: inline-block; 
             padding: 10px 20px; 
+            border: 0;
             cursor: pointer; 
+            font: inherit;
             background-color: #f2f2f2; 
             margin-right: 5px; 
         }
         .tab.active { background-color: #ddd; font-weight: bold; }
-        .tab-content { display: none; }
-        .tab-content.active { display: block; }
     </style>
 </head>
 <body>
     <h1>Kùzu Graph Database</h1>
-    <p><a href="{{ url_for('instructions') }}">View Instructions</a></p>
+    <p><a href="{{ url_for('web.instructions') }}">View Instructions</a></p>
     {% with messages = get_flashed_messages() %}
         {% if messages %}
             <div class="flash">
@@ -45,25 +46,24 @@
             </div>
         {% endif %}
     {% endwith %}
-    <!-- Rest of index.html unchanged -->
     <h2>Add Link</h2>
-    <form method="POST" action="/add_link">
+    <form method="POST" action="{{ url_for('web.add_link') }}">
         <label for="url">URL:</label>
         <input type="text" id="url" name="url" required>
         <button type="submit">Add Link</button>
     </form>
     <h2>Upload CSV</h2>
-    <form method="POST" action="/upload_csv" enctype="multipart/form-data">
+    <form method="POST" action="{{ url_for('web.upload_csv') }}" enctype="multipart/form-data">
         <label for="file">CSV File:</label>
         <input type="file" id="file" name="file" accept=".csv" required>
-        <label for="batch_size">Batch Size (for testing):</label>
-        <input type="number" id="batch_size" name="batch_size" value="5" min="1">
+        <label for="batch_size">Row limit (leave blank to import all rows)</label>
+        <input type="number" id="batch_size" name="batch_size" min="1">
         <button type="submit">Upload CSV</button>
     </form>
     <div class="tab-container">
-        <div class="tab" onclick="openTab('links')">Links</div>
-        <div class="tab" onclick="openTab('interconnections')">Interconnected Links</div>
-        <div class="tab" onclick="openTab('graph')">Graph Visualization</div>
+        <button type="button" class="tab active" data-tab="links" aria-controls="links" aria-pressed="true">Links</button>
+        <button type="button" class="tab" data-tab="interconnections" aria-controls="interconnections" aria-pressed="false">Interconnected Links</button>
+        <button type="button" class="tab" data-tab="graph" aria-controls="graph" aria-pressed="false">Graph Visualization</button>
     </div>
     <div id="links" class="tab-content">
         <h2>Links</h2>
@@ -73,36 +73,29 @@
                 <th>Extracted Keywords</th><th>Category Explanation</th><th>Keyword Explanation</th><th>Raw Content</th>
             </tr>
             {% for link in links %}
-            <tr class="row" data-url="{{ link.url }}">
+            <tr class="link-row">
                 <td>
-                    <form method="POST" action="/delete_link">
+                    <form method="POST" action="{{ url_for('web.delete_link') }}">
                         <input type="hidden" name="url" value="{{ link.url }}">
                         <button type="submit" class="delete-btn">Delete</button>
                     </form>
+                    <button type="button" class="content-toggle" aria-expanded="false"
+                        aria-controls="category-explanation-{{ loop.index }} keyword-explanation-{{ loop.index }} raw-content-{{ loop.index }}">Show content</button>
                 </td>
                 <td class="truncated" title="{{ link.url }}">{{ link.url | truncate(50, True) }}</td>
-                <td class="truncated" title="{{ link.title }}">{{ link.title | truncate(50, True) }}</td>
+                <td class="truncated" title="{{ link.title or '' }}">{{ (link.title or '') | truncate(50, True) }}</td>
                 <td>{{ link.category }}</td>
                 <td>{{ link.raw_category }}</td>
                 <td>{{ link.suggested_category }}</td>
                 <td>{{ link.keywords }}</td>
-                <td>
-                    <span class="truncated" title="{{ link.category_explanation }}">{{ link.category_explanation | truncate(50, True) }}</span>
-                    <div class="full-content">{{ link.category_explanation }}</div>
-                </td>
-                <td>
-                    <span class="truncated" title="{{ link.keyword_explanation }}">{{ link.keyword_explanation | truncate(50, True) }}</span>
-                    <div class="full-content">{{ link.keyword_explanation }}</div>
-                </td>
-                <td>
-                    <span class="truncated" title="{{ link.raw_content }}">{{ link.raw_content | truncate(50, True) }}</span>
-                    <div class="full-content">{{ link.raw_content }}</div>
-                </td>
+                <td><div id="category-explanation-{{ loop.index }}" class="link-content">{{ link.category_explanation or '' }}</div></td>
+                <td><div id="keyword-explanation-{{ loop.index }}" class="link-content">{{ link.keyword_explanation or '' }}</div></td>
+                <td><div id="raw-content-{{ loop.index }}" class="link-content">{{ link.raw_content or '' }}</div></td>
             </tr>
             {% endfor %}
         </table>
     </div>
-    <div id="interconnections" class="tab-content">
+    <div id="interconnections" class="tab-content" hidden>
         <h2>Interconnected Links by Shared Keywords</h2>
         <table>
             <tr><th>Link 1</th><th>Link 2</th><th>Shared Keyword</th><th>Category 1</th><th>Category 2</th></tr>
@@ -117,101 +110,108 @@
             {% endfor %}
         </table>
     </div>
-    <div id="graph" class="tab-content">
+    <div id="graph" class="tab-content" data-endpoint="{{ url_for('web.graph_data') }}" hidden>
         <h2>Graph Visualization</h2>
-        <div id="network"></div>
-        <div id="graph-error" style="color: red;"></div>
+        <div id="graph-status" role="status"></div>
+        <div id="network" hidden></div>
     </div>
     <script>
+        const tabs = document.querySelectorAll('.tab');
+        const panels = document.querySelectorAll('.tab-content');
+        const graphPanel = document.getElementById('graph');
+        const graphStatus = document.getElementById('graph-status');
+        const graphContainer = document.getElementById('network');
+        let network;
+        let loadingGraph = false;
+
         function openTab(tabId) {
-            document.querySelectorAll('.tab-content').forEach(content => {
-                content.classList.remove('active');
+            panels.forEach(panel => {
+                panel.hidden = panel.id !== tabId;
             });
-            document.querySelectorAll('.tab').forEach(tab => {
-                tab.classList.remove('active');
+            tabs.forEach(tab => {
+                const active = tab.dataset.tab === tabId;
+                tab.classList.toggle('active', active);
+                tab.setAttribute('aria-pressed', String(active));
             });
-            document.getElementById(tabId).classList.add('active');
-            document.querySelector(`.tab[onclick="openTab('${tabId}')"]`).classList.add('active');
             if (tabId === 'graph') {
                 loadGraph();
             }
         }
 
-        function loadGraph() {
-            const container = document.getElementById('network');
-            const errorDiv = document.getElementById('graph-error');
-            errorDiv.innerHTML = '';
-            fetch('/graph_data')
-                .then(response => {
-                    if (!response.ok) throw new Error(`HTTP error ${response.status}`);
-                    return response.json();
-                })
-                .then(data => {
-                    if (data.error) {
-                        console.error('Graph data error:', data.error);
-                        errorDiv.innerHTML = 'Graph failed to load: ' + data.error;
-                        return;
-                    }
-                    if (!data.nodes || !data.edges) {
-                        errorDiv.innerHTML = 'Graph failed to load: No nodes or edges returned';
-                        return;
-                    }
-                    const nodes = new vis.DataSet(data.nodes.map(node => ({
-                        ...node,
-                        size: Math.max(20, 20 + (node.label.length / 10) * 5),
-                        font: { multi: 'html', size: 14 },
-                        label: `<b>${node.label.replace(/(.{20})/g, '$1\n')}</b>`
-                    })));
-                    const edges = new vis.DataSet(data.edges);
-                    const graphData = { nodes: nodes, edges: edges };
-                    const options = {
-                        nodes: {
-                            shape: 'circle',
-                            scaling: {
-                                min: 20,
-                                max: 50,
-                                label: { enabled: true }
-                            },
-                            font: {
-                                size: 14,
-                                align: 'center',
-                                multi: 'html',
-                                strokeWidth: 0
-                            },
-                            color: {
-                                background: { Link: '#97C2FC', Category: '#FF7F7F', Keyword: '#7FFF7F' },
-                                border: '#000000'
-                            },
-                            margin: 10
-                        },
-                        edges: { arrows: 'to', color: '#000000' },
-                        physics: { enabled: true }
-                    };
-                    new vis.Network(container, graphData, options);
-                    console.log('Graph loaded successfully');
-                })
-                .catch(error => {
-                    console.error('Error fetching graph data:', error);
-                    errorDiv.innerHTML = 'Graph failed to load: ' + error.message;
-                });
+        async function loadGraph() {
+            if (network) {
+                network.redraw();
+                return;
+            }
+            if (loadingGraph) return;
+
+            loadingGraph = true;
+            graphStatus.classList.remove('error');
+            graphStatus.textContent = 'Loading graph…';
+            try {
+                const { DataSet, Network } = window.vis || {};
+                if (!DataSet || !Network) {
+                    throw new Error('The visualization library is unavailable.');
+                }
+
+                const response = await fetch(graphPanel.dataset.endpoint);
+                const data = await response.json().catch(() => null);
+                if (!response.ok || data?.error) {
+                    throw new Error(data?.error || `The graph request failed with HTTP ${response.status}.`);
+                }
+                if (!Array.isArray(data?.nodes) || !Array.isArray(data.edges)) {
+                    throw new Error('The server returned invalid graph data.');
+                }
+                if (data.nodes.length === 0) {
+                    graphStatus.textContent = 'No graph nodes to display.';
+                    return;
+                }
+                if (graphPanel.hidden) return;
+
+                const nodes = new DataSet(data.nodes.map(node => ({
+                    ...node,
+                    label: String(node.label ?? '').replace(/(.{20})(?=.)/gu, '$1\n')
+                })));
+                const edges = new DataSet(data.edges);
+                const options = {
+                    nodes: {
+                        shape: 'circle',
+                        font: { size: 14, align: 'center', multi: false, strokeWidth: 0 },
+                        color: { border: '#000000' },
+                        margin: 10
+                    },
+                    groups: {
+                        Link: { color: { background: '#97C2FC' } },
+                        Category: { color: { background: '#FF7F7F' } },
+                        Keyword: { color: { background: '#7FFF7F' } }
+                    },
+                    edges: { arrows: 'to', color: '#000000' }
+                };
+                graphContainer.hidden = false;
+                network = new Network(graphContainer, { nodes, edges }, options);
+                graphStatus.textContent = '';
+            } catch (error) {
+                console.error('Graph failed to load', error);
+                graphContainer.hidden = true;
+                graphStatus.classList.add('error');
+                graphStatus.textContent = error.message;
+            } finally {
+                loadingGraph = false;
+            }
         }
 
-        // Initialize first tab (Links) as active
-        openTab('links');
+        tabs.forEach(tab => {
+            tab.addEventListener('click', () => openTab(tab.dataset.tab));
+        });
 
-        // Toggle full content on row click
-        document.querySelectorAll('.row').forEach(row => {
-            row.addEventListener('click', (e) => {
-                if (e.target.classList.contains('delete-btn')) return;
-                const cells = row.querySelectorAll('.truncated, .full-content');
-                cells.forEach(cell => {
-                    const truncated = cell.classList.contains('truncated') ? cell : cell.querySelector('.truncated');
-                    const fullContent = cell.classList.contains('full-content') ? cell : cell.querySelector('.full-content');
-                    if (fullContent) {
-                        fullContent.classList.toggle('expanded');
-                        truncated.style.display = fullContent.classList.contains('expanded') ? 'none' : 'inline';
-                    }
-                });
+        document.querySelectorAll('.link-row').forEach(row => {
+            const toggle = row.querySelector('.content-toggle');
+            row.addEventListener('click', event => {
+                if (event.target.closest('form')) return;
+
+                const expanded = row.classList.toggle('expanded');
+                toggle.setAttribute('aria-expanded', String(expanded));
+                toggle.textContent = expanded ? 'Hide content' : 'Show content';
             });
         });
     </script>

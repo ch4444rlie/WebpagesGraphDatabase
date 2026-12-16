@@ -10,6 +10,7 @@ This project creates a graph database using [Kùzu](https://kuzudb.com/) to stor
 
 ![System diagram showing URLs or CSV input, Flask and web scraping, content cleaning and keyword extraction with Ollama, storage in Kùzu and CSV, and interactive yFiles visualization](assets/system-diagram.png)
 
+The diagram shows the analysis flow shared by the notebook and Flask app. The notebook uses yFiles and the Flask app uses vis-network.
 
 ## Project Overview
 
@@ -19,7 +20,7 @@ This project creates a graph database using [Kùzu](https://kuzudb.com/) to stor
 - **Learning Kùzu**: Serves as a hands-on exploration of Kùzu’s schema creation, Cypher querying, and database management, offering a practical introduction to graph database workflows.
 - **Visual Insights**: Transforms complex relationships into clear, interactive visualizations, making it easier to communicate findings to technical and non-technical audiences.
 
-The pipeline fetches webpage content, processes it using an LLM (Mistral 7B via Ollama) for categorization and keyword extraction, stores the data in Kùzu, and visualizes interconnections with yFiles. 
+The pipeline fetches webpage content, processes it using an LLM (Mistral 7B via Ollama) for categorization and keyword extraction, stores the data in Kùzu, and visualizes interconnections.
 
 ## Features
 
@@ -27,7 +28,7 @@ The pipeline fetches webpage content, processes it using an LLM (Mistral 7B via 
 - **Content Processing**: Uses BeautifulSoup for scraping and an LLM for cleaning and extracting metadata (categories, keywords).
 - **Graph Database**: Stores links, categories, and keywords as nodes in Kùzu, with relationships (`BELONGS_TO`, `HAS_KEYWORD`).
 - **Interconnection Analysis**: Queries Kùzu to find links sharing keywords across different categories.
-- **Visualization**: Renders the graph with yFiles, using distinct colors and shapes for links, categories, and keywords.
+- **Visualization**: Renders the graph with yFiles in the notebook and vis-network in the Flask app, with distinct styles for links, categories, and keywords.
 
 ## Improvements in Version 2
 
@@ -38,7 +39,10 @@ Version 2 builds on the initial project with the following enhancements:
 
 These improvements enhance data quality, enrich the graph structure, and improve the reliability of the database operations.
 
-## Dependencies
-See pyproject.toml (https://github.com/ch4444rlie/WebpagesGraphDatabase/blob/master/pyproject.toml)
+## Run the Flask app
+
+[Setup with Docker or Python](dockerapp/appreadme.md).
+
+The Flask app dependencies are in [requirements.txt](dockerapp/requirements.txt). The notebook dependencies are in [pyproject.toml](pyproject.toml).
 
 
